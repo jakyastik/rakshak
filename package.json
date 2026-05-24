@@ -1,0 +1,26 @@
+{
+  "name": "rakshak",
+  "version": "1.0.0",
+  "description": "Sync your Linux folders with Google Drive",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "echo \"Error: no test specified\" && exit 0"
+  },
+  "keywords": [
+    "linux",
+    "google-drive",
+    "sync",
+    "gui"
+  ],
+  "author": "Jakyastik",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "chokidar": "^3.6.0",
+    "express": "^4.19.2",
+    "googleapis": "^137.1.0"
+  },
+  "devDependencies": {
+    "electron": "^30.0.6"
+  }
+}
