@@ -250,12 +250,17 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
     
     uploads = []
     soft_deletions = []
+    dirs_to_create = []
     
-    # A. Determine uploads and updates
+    # A. Determine uploads, updates, and folders to create
     for rel_path, local_item in local_map.items():
-        if local_item["isFolder"]:
-            continue
         remote_item = drive_map.get(rel_path)
+        
+        if local_item["isFolder"]:
+            if not remote_item:
+                dirs_to_create.append(rel_path)
+            continue
+            
         if not remote_item:
             uploads.append({"relPath": rel_path, **local_item, "type": "new"})
         else:
@@ -266,15 +271,16 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
             else:
                 update_file_state(local_item["absolutePath"], "synced")
                 
-    # B. Determine soft deletions
+    # B. Determine soft deletions (Drive items missing locally)
+    # Deduplicate: only soft-delete the top-most missing items (parent exists locally)
     for rel_path, remote_item in drive_map.items():
-        if remote_item["isFolder"]:
-            continue
         if rel_path not in local_map:
-            soft_deletions.append({"relPath": rel_path, **remote_item})
+            parent_dir = os.path.dirname(rel_path)
+            if parent_dir == "." or parent_dir == "" or parent_dir in local_map:
+                soft_deletions.append({"relPath": rel_path, **remote_item})
             
-    total_ops = len(uploads) + len(soft_deletions)
-    log_cb(f"Backup calculation complete: {len(uploads)} uploads/updates, {len(soft_deletions)} soft deletions")
+    total_ops = len(uploads) + len(soft_deletions) + len(dirs_to_create)
+    log_cb(f"Backup calculation complete: {len(uploads)} uploads/updates, {len(dirs_to_create)} directory creations, {len(soft_deletions)} soft deletions")
     
     if total_ops == 0:
         log_cb("Backup is already perfectly up-to-date!")
@@ -308,11 +314,22 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
         except Exception as e:
             log_cb(f"[Error Archiving] {item['relPath']}: {e}")
             
-    # D. Execute Uploads & Updates
+    # D. Execute Directory Creations & Uploads
     drive_folders_cache = {}
     for r_path, r_item in drive_map.items():
         if r_item["isFolder"]:
             drive_folders_cache[r_path] = r_item["id"]
+            
+    # Ensure missing local subdirectories exist on Google Drive first
+    if dirs_to_create:
+        log_cb(f"Ensuring {len(dirs_to_create)} local subdirectories exist on Google Drive...")
+        # Sort by path length to ensure parent directories are created first
+        dirs_to_create.sort(key=len)
+        for d_path in dirs_to_create:
+            try:
+                ensure_drive_path(drive, backup_folder_id, d_path, drive_folders_cache)
+            except Exception as e:
+                log_cb(f"Error ensuring remote directory path '{d_path}': {e}")
             
     for file in uploads:
         current_op += 1

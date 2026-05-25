@@ -373,25 +373,63 @@ class RakshakWindow(Adw.ApplicationWindow):
     # ==========================================================================
     
     def update_account_info(self):
-        """Requests account details and updates Dashboard & Settings connections."""
-        is_authed = auth.is_authenticated()
+        """Requests account details asynchronously to prevent blocking the main thread."""
+        token_path = os.path.expanduser("~/.config/rakshak/token.json")
+        has_token_file = os.path.exists(token_path)
         
-        if is_authed:
-            # Show logout, hide link auth
+        if has_token_file:
             self.btn_link_auth.set_visible(False)
             self.btn_logout.set_visible(True)
-            self.lbl_auth_status.set_subtitle("Connected and Authorized")
-            
-            # Fetch usage
+            self.lbl_auth_status.set_title("Connecting...")
+            self.lbl_auth_status.set_subtitle("Fetching account information from Google Drive...")
+        else:
+            self.btn_link_auth.set_visible(True)
+            self.btn_logout.set_visible(False)
+            self.lbl_auth_status.set_title("Google Drive Connection")
+            self.lbl_auth_status.set_subtitle("Not Connected. Please save Client ID &amp; Secret in Settings.")
+            self.lbl_quota_title.set_markup("<span weight='bold' size='large'>Storage Usage Not Available</span>")
+            self.lbl_quota_sub.set_label("Connect your account first.")
+            self.storage_chart.set_fraction(0)
+            return
+
+        t = threading.Thread(target=self._fetch_account_info_worker)
+        t.daemon = True
+        t.start()
+
+    def _fetch_account_info_worker(self):
+        try:
+            is_authed = auth.is_authenticated()
+            if not is_authed:
+                GLib.idle_add(self._apply_offline_or_not_connected_state)
+                return
+                
             info = auth.get_account_info()
             if info:
-                self.lbl_auth_status.set_title(f"Connected: {info['name']}")
-                self.lbl_auth_status.set_subtitle(info["email"])
-                
-                # Format numbers
-                self.lbl_quota_title.set_markup(f"<span weight='bold' size='large'>Google Drive: {info['percent']}% Used</span>")
-                self.lbl_quota_sub.set_label(f"{(info['usage']/(1024*1024*1024)):.2f} GB of {(info['limit']/(1024*1024*1024)):.2f} GB used")
-                self.storage_chart.set_fraction(info["percent"] / 100)
+                GLib.idle_add(self._apply_account_info_ui, info)
+            else:
+                GLib.idle_add(self._apply_offline_or_not_connected_state, True)
+        except Exception as e:
+            print(f"Error checking credentials or updating UI: {e}")
+            GLib.idle_add(self._apply_offline_or_not_connected_state, True)
+
+    def _apply_account_info_ui(self, info):
+        self.btn_link_auth.set_visible(False)
+        self.btn_logout.set_visible(True)
+        self.lbl_auth_status.set_title(f"Connected: {info['name']}")
+        self.lbl_auth_status.set_subtitle(info["email"])
+        self.lbl_quota_title.set_markup(f"<span weight='bold' size='large'>Google Drive: {info['percent']}% Used</span>")
+        self.lbl_quota_sub.set_label(f"{(info['usage']/(1024*1024*1024)):.2f} GB of {(info['limit']/(1024*1024*1024)):.2f} GB used")
+        self.storage_chart.set_fraction(info["percent"] / 100)
+
+    def _apply_offline_or_not_connected_state(self, offline=False):
+        if offline:
+            self.btn_link_auth.set_visible(False)
+            self.btn_logout.set_visible(True)
+            self.lbl_auth_status.set_title("Offline Status")
+            self.lbl_auth_status.set_subtitle("Unable to refresh Google token (offline or temporary DNS failure).")
+            self.lbl_quota_title.set_markup("<span weight='bold' size='large'>Storage Usage Offline</span>")
+            self.lbl_quota_sub.set_label("Continuous backup is pending network reconnect.")
+            self.storage_chart.set_fraction(0)
         else:
             self.btn_link_auth.set_visible(True)
             self.btn_logout.set_visible(False)
@@ -735,14 +773,21 @@ class RakshakWindow(Adw.ApplicationWindow):
         """Callback triggered when a local file creation/modification/deletion event occurs."""
         # Safely dispatch to the main thread to ensure GLib thread safety
         GLib.idle_add(self._handle_local_change_safe, src_path)
+        # Force the main GLib context to wake up instantly to process queue
+        GLib.main_context_default().wakeup()
         
     def _handle_local_change_safe(self, src_path):
         if sync.is_sync_running():
             return
             
+        # Ignore if any component in the directory path is hidden (starts with a dot)
+        # or matches common heavy development cache/temp folders
+        parts = src_path.split(os.sep)
+        if any(p.startswith(".") for p in parts if p) or any(p in ("node_modules", "Cache", "Code Cache") for p in parts):
+            return
+            
         basename = os.path.basename(src_path)
-        # Ignore common lock files, hidden system files and editor temp files
-        if basename.startswith(".") or basename.endswith("~") or ".gdoc" in basename or "goutputstream" in basename:
+        if basename.endswith("~") or ".gdoc" in basename or "goutputstream" in basename:
             return
             
         # Debounce the sync execution using GLib.timeout_add
@@ -758,6 +803,7 @@ class RakshakWindow(Adw.ApplicationWindow):
         if not sync.is_sync_running():
             self.append_log_message(f"Local filesystem change detected in '{os.path.basename(src_path)}'. Starting sync...")
             GLib.idle_add(self.on_sync_clicked, None)
+            GLib.main_context_default().wakeup()
         return False # Return False to execute exactly once
 
 
@@ -944,6 +990,7 @@ class RakshakWindow(Adw.ApplicationWindow):
                 self.tray_process.terminate()
             except Exception:
                 pass
+            self.tray_process = None
         self.app.quit()
 
 class LocalFolderChangeHandler(FileSystemEventHandler):
@@ -952,6 +999,5 @@ class LocalFolderChangeHandler(FileSystemEventHandler):
         self.callback = callback
         
     def on_any_event(self, event):
-        if event.is_directory:
-            return
+        # Trigger sync on both file and directory events to capture all structural changes
         self.callback(event.src_path)

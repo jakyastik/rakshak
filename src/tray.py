@@ -1,5 +1,6 @@
 import os
 import sys
+import ctypes
 import threading
 from PIL import Image
 import pystray
@@ -8,6 +9,16 @@ import pystray
 if "PYSTRAY_BACKEND" not in os.environ:
     if os.environ.get("XDG_SESSION_TYPE") == "wayland":
         os.environ["PYSTRAY_BACKEND"] = "appindicator"
+
+# UNIX Kernel-Level Parent Death Signal Registration (PR_SET_PDEATHSIG)
+# This ensures the kernel automatically terminates this process with SIGTERM
+# if the parent Python application crashes or exits.
+try:
+    libc = ctypes.CDLL("libc.so.6")
+    # PR_SET_PDEATHSIG is 1, SIGTERM is 15
+    libc.prctl(1, 15)
+except Exception:
+    pass
 
 icon = None
 
@@ -41,8 +52,6 @@ def setup_tray_and_run():
     )
     
     icon = pystray.Icon("rakshak", icon_image, "Rakshak - Google Drive Sync", menu)
-    
-    # Run the icon main loop synchronously on the main thread for maximum GTK/GLib stability
     icon.run()
 
 def main():
@@ -64,6 +73,7 @@ def main():
         except Exception:
             pass
         finally:
+            # Stdin closed means parent process exited (broken pipe). Exit immediately!
             if icon:
                 icon.stop()
             sys.exit(0)
