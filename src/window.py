@@ -1,4 +1,5 @@
 import os
+import sys
 from datetime import datetime
 import gi
 gi.require_version("Gtk", "4.0")
@@ -11,6 +12,8 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 import math
 import cairo
+import threading
+import time
 
 class StorageChart(Gtk.DrawingArea):
     def __init__(self):
@@ -421,12 +424,13 @@ class RakshakWindow(Adw.ApplicationWindow):
             
         for index, folder in enumerate(folders):
             row = Adw.ActionRow()
-            row.set_title(folder["localPath"])
+            backup_name = folder.get("backupName") or os.path.basename(folder["localPath"])
+            row.set_title(backup_name)
             row.set_activatable(True)
             row.folder_path = folder["localPath"]
             
             last_synced = folder.get("lastSynced")
-            subtitle = f"Drive ID: {folder['driveFolderId']} | Last Synced: {last_synced if last_synced else 'Pending Sync'}"
+            subtitle = f"{folder['localPath']} | Last Backup: {last_synced if last_synced else 'Pending Sync'}"
             row.set_subtitle(subtitle)
             
             # Remove Button
@@ -527,7 +531,7 @@ class RakshakWindow(Adw.ApplicationWindow):
             subprocess.run(["xdg-open", row.folder_path])
 
     def on_map_folder_clicked(self, btn):
-        """Opens Drive Folder Picker Dialog Modal."""
+        """Opens native Local Folder Chooser Dialog."""
         if not auth.is_authenticated():
             dialog = Adw.MessageDialog(
                 transient_for=self,
@@ -538,49 +542,55 @@ class RakshakWindow(Adw.ApplicationWindow):
             dialog.present()
             return
             
-        picker = DriveFolderPicker(self, self.on_drive_folder_selected)
-        picker.present()
+        dialog = Gtk.FileChooserNative(
+            title="Select Folder to Backup",
+            transient_for=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER
+        )
+        dialog.connect("response", self._on_local_folder_picked)
+        dialog.show()
 
-    def on_drive_folder_selected(self, drive_folder_id, drive_folder_name):
-        """Processes folder mapped from selection."""
-        google_drive_root = os.path.expanduser("~/Google Drive")
-        os.makedirs(google_drive_root, exist_ok=True)
-        
-        candidate_name = drive_folder_name
-        local_path = os.path.join(google_drive_root, candidate_name)
-        counter = 1
-        
+    def _on_local_folder_picked(self, dialog, response_id):
+        if response_id == Gtk.ResponseType.ACCEPT:
+            gfile = dialog.get_file()
+            local_path = gfile.get_path()
+            if local_path:
+                self._add_backup_folder(local_path)
+        dialog.destroy()
+
+    def _add_backup_folder(self, local_path):
         app_config = config.get_config()
-        existing_folders = app_config.get("folders", [])
+        folders = app_config.get("folders", [])
         
         # Check uniqueness
-        while os.path.exists(local_path):
-            # Check if this exact drive folder ID is already mapped to this exact path
-            already_mapped = False
-            for f in existing_folders:
-                if f["localPath"] == local_path and f["driveFolderId"] == drive_folder_id:
-                    already_mapped = True
-                    break
-            if already_mapped:
-                self.append_log_message(f'Folder "{drive_folder_name}" is already mapped to {local_path}')
+        for f in folders:
+            if f["localPath"] == local_path:
+                dialog = Adw.MessageDialog(
+                    transient_for=self,
+                    heading="Already Mapped",
+                    body=f"The folder '{local_path}' is already configured for backups."
+                )
+                dialog.add_response("ok", "OK")
+                dialog.present()
                 return
                 
-            candidate_name = f"{drive_folder_name} ({counter})"
-            local_path = os.path.join(google_drive_root, candidate_name)
+        backup_name = os.path.basename(local_path)
+        candidate_name = backup_name
+        counter = 1
+        while any(f.get("backupName") == candidate_name for f in folders):
+            candidate_name = f"{backup_name} ({counter})"
             counter += 1
             
-        os.makedirs(local_path, exist_ok=True)
-        
         new_mapping = {
             "localPath": local_path,
-            "driveFolderId": drive_folder_id,
+            "backupName": candidate_name,
+            "driveFolderId": "",
             "lastSynced": None
         }
         
-        updated = [*existing_folders, new_mapping]
+        updated = [*folders, new_mapping]
         config.update_config({"folders": updated})
-        self.append_log_message(f'Mapped Google Drive folder "{drive_folder_name}" (ID: {drive_folder_id}) to: {local_path}')
-        
+        self.append_log_message(f"Added local backup folder: {local_path} -> UniqueName: '{candidate_name}'")
         self.render_mapped_folders()
         self.init_watcher()
 
@@ -600,6 +610,13 @@ class RakshakWindow(Adw.ApplicationWindow):
         self.btn_header_sync.set_sensitive(False)
         self.sync_details_group.set_visible(True)
         
+        if hasattr(self, "tray_process") and self.tray_process:
+            try:
+                self.tray_process.stdin.write("syncing\n")
+                self.tray_process.stdin.flush()
+            except Exception:
+                pass
+                
         # Start Sync in thread
         started = sync.start_sync(
             log_cb=lambda text: GLib.idle_add(self.append_log_message, text),
@@ -636,6 +653,13 @@ class RakshakWindow(Adw.ApplicationWindow):
         self.btn_header_sync.set_sensitive(True)
         self.sync_details_group.set_visible(False)
         
+        if hasattr(self, "tray_process") and self.tray_process:
+            try:
+                self.tray_process.stdin.write("idle\n")
+                self.tray_process.stdin.flush()
+            except Exception:
+                pass
+                
         self.append_log_message(f"Sync complete. Status: {message}")
         
         self.update_account_info()
@@ -709,6 +733,10 @@ class RakshakWindow(Adw.ApplicationWindow):
             
     def on_local_change_detected(self, src_path):
         """Callback triggered when a local file creation/modification/deletion event occurs."""
+        # Safely dispatch to the main thread to ensure GLib thread safety
+        GLib.idle_add(self._handle_local_change_safe, src_path)
+        
+    def _handle_local_change_safe(self, src_path):
         if sync.is_sync_running():
             return
             
@@ -731,6 +759,8 @@ class RakshakWindow(Adw.ApplicationWindow):
             self.append_log_message(f"Local filesystem change detected in '{os.path.basename(src_path)}'. Starting sync...")
             GLib.idle_add(self.on_sync_clicked, None)
         return False # Return False to execute exactly once
+
+
 
     def add_nautilus_bookmark(self):
         """Creates the local Google Drive path and links it directly to the Nautilus sidebar bookmarks."""
@@ -862,32 +892,56 @@ class RakshakWindow(Adw.ApplicationWindow):
         return True # Intercept close request to prevent window destruction
 
     def setup_tray(self):
-        """Configures and runs the background system tray status icon."""
-        def on_open(icon, item):
-            GLib.idle_add(self.present)
-            
-        def on_sync(icon, item):
-            GLib.idle_add(self.on_sync_clicked, None)
-            
-        def on_quit(icon, item):
-            icon.stop()
-            GLib.idle_add(self.force_quit)
-            
+        """Launches the background system tray process and sets up communication pipes."""
+        import subprocess
+        import threading
+        
+        tray_script = os.path.join(os.path.dirname(__file__), "tray.py")
         try:
-            self.tray_icon = setup_tray_icon(on_open, on_sync, on_quit)
-            self.append_log_message("System Tray Icon initialized successfully.")
+            # Launch src/tray.py in a separate Python process
+            self.tray_process = subprocess.Popen(
+                [sys.executable, tray_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1
+            )
+            
+            # Start a background thread to read messages from the tray process
+            def read_tray_stdout():
+                try:
+                    for line in self.tray_process.stdout:
+                        msg = line.strip()
+                        if msg == "open":
+                            GLib.idle_add(self.present)
+                        elif msg == "sync":
+                            GLib.idle_add(self.on_sync_clicked, None)
+                        elif msg == "quit":
+                            GLib.idle_add(self.force_quit)
+                except Exception as e:
+                    GLib.idle_add(self.append_log_message, f"Tray communication lost: {e}")
+            
+            t = threading.Thread(target=read_tray_stdout)
+            t.daemon = True
+            t.start()
+            
+            self.append_log_message("System Tray process launched successfully.")
         except Exception as e:
-            self.append_log_message(f"Could not load tray icon: {e}")
+            self.append_log_message(f"Could not launch tray process: {e}")
             
     def force_quit(self):
-        """Cleanly stops the watchers, removes timers, stops tray icon, and exits Gtk."""
+        """Cleanly stops the watchers, removes timers, stops tray icon process, and exits Gtk."""
         self.stop_watcher()
+        self.poller_active = False
         if hasattr(self, "_timer_id") and self._timer_id:
             GLib.source_remove(self._timer_id)
             self._timer_id = None
-        if hasattr(self, "tray_icon") and self.tray_icon:
+        if hasattr(self, "tray_process") and self.tray_process:
             try:
-                self.tray_icon.stop()
+                self.tray_process.stdin.write("quit\n")
+                self.tray_process.stdin.flush()
+                self.tray_process.terminate()
             except Exception:
                 pass
         self.app.quit()
@@ -901,32 +955,3 @@ class LocalFolderChangeHandler(FileSystemEventHandler):
         if event.is_directory:
             return
         self.callback(event.src_path)
-
-def setup_tray_icon(on_open, on_sync, on_quit):
-    """Initializes pystray Icon using X11/Xorg backend to run asynchronously in a background thread."""
-    import os
-    os.environ["PYSTRAY_BACKEND"] = "xorg"
-    import pystray
-    from PIL import Image
-    
-    icon_path = os.path.expanduser("~/.config/rakshak/google-drive-icon.png")
-    if os.path.exists(icon_path):
-        icon_image = Image.open(icon_path)
-    else:
-        # Fallback empty image
-        icon_image = Image.new("RGBA", (64, 64), (255, 255, 255, 0))
-        
-    menu = pystray.Menu(
-        pystray.MenuItem("Open Rakshak", on_open, default=True),
-        pystray.MenuItem("Sync Now", on_sync),
-        pystray.MenuItem("Quit", on_quit)
-    )
-    
-    icon = pystray.Icon("rakshak", icon_image, "Rakshak - Google Drive Sync", menu)
-    
-    import threading
-    t = threading.Thread(target=icon.run)
-    t.daemon = True
-    t.start()
-    
-    return icon
