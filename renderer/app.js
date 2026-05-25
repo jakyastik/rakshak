@@ -12,6 +12,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     account: null
   };
 
+  // Google Drive Folder Picker Modal State
+  const modalState = {
+    currentFolderId: 'root',
+    history: [{ id: 'root', name: 'My Drive' }],
+    selectedFolder: null // { id, name }
+  };
+
   // SVG Circumference for storage progress ring: 2 * PI * r = 2 * PI * 40 = 251.327
   const PROGRESS_RING_CIRCUMFERENCE = 251.327;
 
@@ -44,6 +51,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   // DOM Elements - Folder mappings
   const foldersListContainer = document.getElementById('folders-list-container');
   const btnAddFolder = document.getElementById('btn-add-folder');
+
+  // Google Drive Folder Picker Modal Elements
+  const folderPickerModal = document.getElementById('folder-picker-modal');
+  const btnClosePicker = document.getElementById('btn-close-picker');
+  const btnCancelPicker = document.getElementById('btn-cancel-picker');
+  const btnConfirmPicker = document.getElementById('btn-confirm-picker');
+  const modalBreadcrumbs = document.getElementById('modal-breadcrumbs');
+  const modalFolderList = document.getElementById('modal-folder-list');
 
   // DOM Elements - Console Logs
   const consoleOutput = document.getElementById('console-output');
@@ -102,6 +117,134 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ==========================================================================
   // 2. Render Functions
   // ==========================================================================
+
+  // --- Google Drive Folder Picker Modal Controller ---
+  function openFolderPicker() {
+    if (!state.isAuthed) {
+      alert('Please connect your Google Drive account in Settings first.');
+      return;
+    }
+    modalState.currentFolderId = 'root';
+    modalState.history = [{ id: 'root', name: 'My Drive' }];
+    modalState.selectedFolder = null;
+    
+    btnConfirmPicker.disabled = true;
+    btnConfirmPicker.innerText = 'Select Folder';
+    
+    folderPickerModal.classList.add('show');
+    loadModalFolders();
+  }
+
+  function closeFolderPicker() {
+    folderPickerModal.classList.remove('show');
+  }
+
+  async function loadModalFolders() {
+    modalFolderList.innerHTML = `
+      <div class="modal-loading-state">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="animation: spin 1.2s linear infinite;">
+          <line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"/><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"/><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"/>
+        </svg>
+        <p>Loading folders...</p>
+      </div>
+    `;
+    
+    renderBreadcrumbs();
+    
+    const result = await window.api.listDriveFolders(modalState.currentFolderId);
+    if (!result.success) {
+      modalFolderList.innerHTML = `
+        <div class="modal-empty-state">
+          <p style="color: var(--destructive-bg-color); font-weight: 600;">Error: ${result.error}</p>
+        </div>
+      `;
+      return;
+    }
+    
+    const folders = result.folders;
+    if (folders.length === 0) {
+      modalFolderList.innerHTML = `
+        <div class="modal-empty-state">
+          <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-dim); opacity: 0.6;">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <p>No subfolders found in this directory.</p>
+        </div>
+      `;
+      return;
+    }
+    
+    modalFolderList.innerHTML = '';
+    folders.forEach(folder => {
+      const row = document.createElement('div');
+      row.className = 'modal-folder-row';
+      row.dataset.id = folder.id;
+      row.dataset.name = folder.name;
+      
+      row.innerHTML = `
+        <div class="folder-icon">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+        </div>
+        <div class="folder-name">${folder.name}</div>
+      `;
+      
+      row.addEventListener('click', (e) => {
+        document.querySelectorAll('.modal-folder-row').forEach(r => r.classList.remove('selected'));
+        row.classList.add('selected');
+        
+        modalState.selectedFolder = { id: folder.id, name: folder.name };
+        btnConfirmPicker.disabled = false;
+        btnConfirmPicker.innerText = `Select "${folder.name}"`;
+      });
+      
+      row.addEventListener('dblclick', () => {
+        modalState.history.push({ id: folder.id, name: folder.name });
+        modalState.currentFolderId = folder.id;
+        modalState.selectedFolder = null;
+        btnConfirmPicker.disabled = true;
+        btnConfirmPicker.innerText = 'Select Folder';
+        loadModalFolders();
+      });
+      
+      modalFolderList.appendChild(row);
+    });
+  }
+
+  function renderBreadcrumbs() {
+    modalBreadcrumbs.innerHTML = '';
+    modalState.history.forEach((crumb, index) => {
+      const item = document.createElement('span');
+      item.innerText = crumb.name;
+      item.dataset.id = crumb.id;
+      item.dataset.index = index;
+      
+      item.className = 'breadcrumb-item';
+      if (index === modalState.history.length - 1) {
+        item.classList.add('active');
+      }
+      
+      item.addEventListener('click', () => {
+        const targetIndex = parseInt(item.dataset.index, 10);
+        modalState.history = modalState.history.slice(0, targetIndex + 1);
+        modalState.currentFolderId = crumb.id;
+        modalState.selectedFolder = null;
+        btnConfirmPicker.disabled = true;
+        btnConfirmPicker.innerText = 'Select Folder';
+        loadModalFolders();
+      });
+      
+      modalBreadcrumbs.appendChild(item);
+      
+      if (index < modalState.history.length - 1) {
+        const separator = document.createElement('span');
+        separator.className = 'breadcrumb-separator';
+        separator.innerText = ' / ';
+        modalBreadcrumbs.appendChild(separator);
+      }
+    });
+  }
 
   // Render Storage Circular Progress Ring
   function setStorageQuotaRing(percent) {
@@ -288,19 +431,33 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 3. Button Click Listeners
   // ==========================================================================
 
-  // Select and Map Folder button clicked
-  btnAddFolder.addEventListener('click', async () => {
-    const localPath = await window.api.selectFolder();
-    if (!localPath) return; // cancelled
+  // Select and Map Folder button clicked - opens Google Drive Picker Modal!
+  btnAddFolder.addEventListener('click', () => {
+    openFolderPicker();
+  });
+
+  // Google Drive Folder Picker Event Listeners
+  btnClosePicker.addEventListener('click', closeFolderPicker);
+  btnCancelPicker.addEventListener('click', closeFolderPicker);
+
+  btnConfirmPicker.addEventListener('click', async () => {
+    if (!modalState.selectedFolder) return;
+
+    const { id, name } = modalState.selectedFolder;
+    btnConfirmPicker.disabled = true;
+    btnConfirmPicker.innerText = 'Mapping...';
 
     try {
-      const updatedFolders = await window.api.addFolder(localPath);
+      const updatedFolders = await window.api.mapDriveFolder(id, name);
       state.config.folders = updatedFolders;
       renderFoldersList();
       updateDashboardStats();
-      appendLog(`Mapped folder: ${localPath}`);
+      appendLog(`Mapped Google Drive folder "${name}" (ID: ${id}) to local machine.`);
+      closeFolderPicker();
     } catch (err) {
-      alert(`Could not add folder: ${err.message}`);
+      alert(`Could not map folder: ${err.message}`);
+      btnConfirmPicker.disabled = false;
+      btnConfirmPicker.innerText = `Select "${name}"`;
     }
   });
 

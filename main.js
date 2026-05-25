@@ -1,5 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { google } = require('googleapis');
 
 // Disable GPU Hardware Acceleration on Linux to prevent buggy high-CPU VSync emulation loops
 app.disableHardwareAcceleration();
@@ -18,6 +21,7 @@ function createWindow() {
     minWidth: 950,
     minHeight: 700,
     title: 'Rakshak - Google Drive Sync',
+    icon: path.join(__dirname, 'renderer', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -279,4 +283,93 @@ ipcMain.handle('sync:start', async () => {
 
 ipcMain.handle('sync:is-running', () => {
   return syncManager.isSyncRunning();
+});
+
+// Google Drive Folder Browser IPC Handlers
+ipcMain.handle('drive:list-folders', async (event, parentFolderId = 'root') => {
+  try {
+    const oauth2Client = authManager.getAuthenticatedClient();
+    const drive = google.drive({ version: 'v3', auth: oauth2Client });
+    
+    const response = await drive.files.list({
+      q: `'${parentFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+      fields: 'files(id, name)',
+      orderBy: 'name',
+      pageSize: 1000
+    });
+    
+    return { success: true, folders: response.data.files || [] };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('drive:get-folder-metadata', async (event, folderId) => {
+  try {
+    const oauth2Client = authManager.getAuthenticatedClient();
+    const drive = google.drive({ version: 'v3', auth: oauth2Client });
+    
+    const response = await drive.files.get({
+      fileId: folderId,
+      fields: 'id, name, parents'
+    });
+    
+    return { success: true, folder: response.data };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('folder:map-drive', async (event, driveFolderId, driveFolderName) => {
+  const googleDriveRoot = path.join(os.homedir(), 'Google Drive');
+  
+  // 1. Ensure ~/Google Drive exists
+  if (!fs.existsSync(googleDriveRoot)) {
+    fs.mkdirSync(googleDriveRoot, { recursive: true });
+  }
+
+  // 2. Resolve a unique local name under ~/Google Drive/
+  let candidateName = driveFolderName;
+  let localPath = path.join(googleDriveRoot, candidateName);
+  let counter = 1;
+  
+  while (fs.existsSync(localPath)) {
+    const currentConfig = configManager.getConfig();
+    const existingMapping = currentConfig.folders.find(f => f.localPath === localPath);
+    if (existingMapping) {
+      if (existingMapping.driveFolderId === driveFolderId) {
+        return currentConfig.folders;
+      }
+    }
+    candidateName = `${driveFolderName} (${counter})`;
+    localPath = path.join(googleDriveRoot, candidateName);
+    counter++;
+  }
+
+  // Ensure local subdirectory exists
+  if (!fs.existsSync(localPath)) {
+    fs.mkdirSync(localPath, { recursive: true });
+  }
+
+  const currentConfig = configManager.getConfig();
+  const exists = currentConfig.folders.some(f => f.driveFolderId === driveFolderId);
+  if (exists) {
+    throw new Error('This Google Drive folder is already mapped.');
+  }
+
+  const newFolder = {
+    localPath,
+    driveFolderId,
+    lastSynced: null
+  };
+
+  const updatedFolders = [...currentConfig.folders, newFolder];
+  configManager.updateConfig({ folders: updatedFolders });
+  
+  sendSyncLog(`Mapped Google Drive folder "${driveFolderName}" to local: ${localPath}`);
+  
+  // Restart auto sync watcher to include new folder
+  initializeAutoSync();
+
+  return updatedFolders;
 });

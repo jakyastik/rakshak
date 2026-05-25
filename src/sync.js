@@ -163,51 +163,83 @@ async function createRootDriveFolder(drive, folderName) {
 }
 
 /**
- * Performs synchronization for a single folder mapping.
+ * Downloads a file from Google Drive to local disk, streaming with a progress callback.
+ */
+async function downloadFileFromDrive(drive, fileId, localFilePath, size, progressCallback) {
+  // Ensure the local target folder exists
+  const parentDir = path.dirname(localFilePath);
+  if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
+
+  const dest = fs.createWriteStream(localFilePath);
+  const response = await drive.files.get(
+    { fileId: fileId, alt: 'media' },
+    { responseType: 'stream' }
+  );
+
+  return new Promise((resolve, reject) => {
+    let bytesRead = 0;
+    
+    response.data
+      .on('data', (chunk) => {
+        bytesRead += chunk.length;
+        const percent = size > 0 ? Math.round((bytesRead / size) * 100) : 100;
+        progressCallback(percent, bytesRead);
+      })
+      .on('end', () => {
+        dest.end();
+      })
+      .on('error', (err) => {
+        dest.close();
+        reject(err);
+      });
+
+    dest.on('finish', () => {
+      resolve();
+    });
+
+    dest.on('error', (err) => {
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Performs bidirectional synchronization for a single folder mapping.
  * 
- * @param {Object} folderMapping Folder structure { localPath, driveFolderId }
+ * @param {Object} folderMapping Folder structure { localPath, driveFolderId, lastSynced }
  * @param {Function} logCallback Receives string log messages
  * @param {Function} progressCallback Receives (file, percent, bytesTransferred, activeSyncs)
  */
 async function syncFolder(folderMapping, logCallback, progressCallback) {
   const oauth2Client = authManager.getAuthenticatedClient();
   const drive = google.drive({ version: 'v3', auth: oauth2Client });
-  const { localPath, driveFolderId } = folderMapping;
+  const { localPath, driveFolderId, lastSynced } = folderMapping;
 
-  logCallback(`Starting sync for: ${localPath}`);
+  logCallback(`Starting bidirectional sync for: ${localPath}`);
 
   // 1. Ensure local path exists
   if (!fs.existsSync(localPath)) {
-    throw new Error(`Local folder does not exist: ${localPath}`);
+    logCallback(`Creating local directory: ${localPath}`);
+    fs.mkdirSync(localPath, { recursive: true });
   }
 
-  const folderName = path.basename(localPath);
-
   // 2. Resolve Drive Folder ID
-  let targetFolderId = driveFolderId;
-  if (!targetFolderId) {
-    logCallback(`No mapped Google Drive folder found. Creating a new one...`);
-    targetFolderId = await createRootDriveFolder(drive, folderName);
-    
-    // Save folder mapping ID in config
-    const currentConfig = configManager.getConfig();
-    const mapped = currentConfig.folders.map(f => {
-      if (f.localPath === localPath) {
-        return { ...f, driveFolderId: targetFolderId };
-      }
-      return f;
-    });
-    configManager.updateConfig({ folders: mapped });
-    folderMapping.driveFolderId = targetFolderId;
-    logCallback(`Mapped folder to Google Drive ID: ${targetFolderId}`);
+  if (!driveFolderId) {
+    throw new Error('Google Drive folder ID is missing. Cannot sync.');
   }
 
   // 3. Scan Local and Remote Files
-  logCallback(`Scanning local filesystem...`);
+  logCallback(`Scanning local filesystem under: ${localPath}...`);
   const localMap = scanLocalFolder(localPath);
 
-  logCallback(`Scanning Google Drive folder...`);
-  const driveMap = await scanDriveFolder(drive, targetFolderId);
+  logCallback(`Scanning Google Drive folder (ID: ${driveFolderId})...`);
+  const driveMap = await scanDriveFolder(drive, driveFolderId);
+
+  // Parse last synced timestamp (T_last)
+  const T_last = lastSynced ? new Date(lastSynced).getTime() : 0;
+  logCallback(`Last sync completed at: ${lastSynced ? new Date(lastSynced).toLocaleString() : 'Never (First Sync)'}`);
 
   // Initialize Drive folder cache with existing remote folders
   const driveFoldersCache = {};
@@ -217,109 +249,208 @@ async function syncFolder(folderMapping, logCallback, progressCallback) {
     }
   }
 
-  // 4. Compare and Determine Actions
-  const uploads = [];
-  const deletions = [];
+  // Determine Actions
+  const downloads = []; // files to download from Drive
+  const uploads = [];   // files to upload from local
+  const localDeletions = []; // local files to delete
+  const remoteDeletions = []; // remote files to delete
 
   const config = configManager.getConfig();
   const deletePolicy = config.settings.deletePolicy;
 
-  // Find additions and modifications
+  // Case 1: Loop through driveMap (Remote items)
+  for (const [relPath, remoteItem] of Object.entries(driveMap)) {
+    if (remoteItem.isFolder) continue;
+
+    const localItem = localMap[relPath];
+    const T_remote = remoteItem.modifiedTime;
+
+    if (localItem) {
+      const T_local = localItem.modifiedTime;
+      
+      if (T_remote > T_local + 2000) {
+        downloads.push({ relPath, ...remoteItem, reason: 'remote newer' });
+      } else if (T_local > T_remote + 2000) {
+        uploads.push({ relPath, ...localItem, type: 'update', fileId: remoteItem.id, reason: 'local newer' });
+      }
+    } else {
+      if (T_last === 0) {
+        downloads.push({ relPath, ...remoteItem, reason: 'initial download' });
+      } else {
+        if (T_remote <= T_last + 2000) {
+          if (deletePolicy === 'clean') {
+            remoteDeletions.push({ relPath, ...remoteItem });
+          } else {
+            downloads.push({ relPath, ...remoteItem, reason: 'restore archive' });
+          }
+        } else {
+          downloads.push({ relPath, ...remoteItem, reason: 'new remote' });
+        }
+      }
+    }
+  }
+
+  // Case 2: Loop through localMap (Local items)
   for (const [relPath, localItem] of Object.entries(localMap)) {
-    if (localItem.isFolder) continue; // Folders are created on demand during file upload
+    if (localItem.isFolder) continue;
 
     const remoteItem = driveMap[relPath];
+    const T_local = localItem.modifiedTime;
 
     if (!remoteItem) {
-      uploads.push({ relPath, ...localItem, type: 'new' });
-    } else {
-      // Compare size and modification times.
-      // 1-second margin (1000ms) handles slight latency/float roundings in Drive timestamps.
-      const isModified = localItem.size !== remoteItem.size || localItem.modifiedTime > (remoteItem.modifiedTime + 1000);
-      if (isModified) {
-        uploads.push({ relPath, ...localItem, type: 'update', fileId: remoteItem.id });
+      if (T_last === 0) {
+        uploads.push({ relPath, ...localItem, type: 'new', reason: 'initial upload' });
+      } else {
+        if (T_local <= T_last + 2000) {
+          if (deletePolicy === 'clean') {
+            localDeletions.push({ relPath, ...localItem });
+          } else {
+            uploads.push({ relPath, ...localItem, type: 'new', reason: 'restore to drive' });
+          }
+        } else {
+          uploads.push({ relPath, ...localItem, type: 'new', reason: 'new local' });
+        }
       }
     }
   }
 
-  // Find deletions
-  if (deletePolicy === 'clean') {
-    for (const [relPath, remoteItem] of Object.entries(driveMap)) {
-      if (!localMap[relPath]) {
-        deletions.push({ relPath, ...remoteItem });
-      }
-    }
-  }
-
-  const totalOps = uploads.length + deletions.length;
-  logCallback(`Comparison complete. ${uploads.length} files to upload/update, ${deletions.length} files to delete.`);
+  const totalOps = downloads.length + uploads.length + localDeletions.length + remoteDeletions.length;
+  logCallback(`Comparison complete:`);
+  logCallback(`- ${downloads.length} files to download`);
+  logCallback(`- ${uploads.length} files to upload/update`);
+  logCallback(`- ${localDeletions.length} files to delete locally`);
+  logCallback(`- ${remoteDeletions.length} files to delete on Drive`);
 
   if (totalOps === 0) {
     logCallback(`Sync finished. All files are up to date!`);
-    return { uploaded: 0, deleted: 0 };
+    return { uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0 };
   }
 
+  let downloadedCount = 0;
   let uploadedCount = 0;
-  let deletedCount = 0;
+  let deletedLocalCount = 0;
+  let deletedRemoteCount = 0;
+  let currentProgressOp = 0;
 
-  // 5. Execute Deletions
-  // Delete in reverse order of path length so nested files are deleted before parent folders
-  const sortedDeletions = deletions.sort((a, b) => b.relPath.length - a.relPath.length);
-  for (const item of sortedDeletions) {
-    logCallback(`[Deleting] ${item.relPath} from Drive...`);
+  // --- Step A: Local Deletions ---
+  for (const file of localDeletions) {
+    logCallback(`[Deleting Local] ${file.relativePath}...`);
     try {
-      await drive.files.delete({ fileId: item.id });
-      deletedCount++;
+      if (fs.existsSync(file.absolutePath)) {
+        fs.unlinkSync(file.absolutePath);
+      }
+      deletedLocalCount++;
     } catch (error) {
-      logCallback(`[Error Deleting] ${item.relPath}: ${error.message}`);
+      logCallback(`[Error Deleting Local] ${file.relativePath}: ${error.message}`);
     }
   }
 
-  // 6. Execute Uploads
+  // --- Step B: Remote Deletions ---
+  for (const file of remoteDeletions) {
+    logCallback(`[Deleting Drive] ${file.relPath}...`);
+    try {
+      await drive.files.delete({ fileId: file.id });
+      deletedRemoteCount++;
+    } catch (error) {
+      logCallback(`[Error Deleting Drive] ${file.relPath}: ${error.message}`);
+    }
+  }
+
+  // --- Step C: Remote Folders Creation ---
+  for (const [relPath, remoteItem] of Object.entries(driveMap)) {
+    if (remoteItem.isFolder) {
+      const dirPath = path.join(localPath, relPath);
+      if (!fs.existsSync(dirPath)) {
+        logCallback(`[Creating Local Directory] ${relPath}...`);
+        fs.mkdirSync(dirPath, { recursive: true });
+      }
+    }
+  }
+
+  // --- Step D: Downloads ---
+  for (const file of downloads) {
+    currentProgressOp++;
+    const targetLocalPath = path.join(localPath, file.relPath);
+    logCallback(`[Downloading] ${file.relPath} (${(file.size / (1024 * 1024)).toFixed(2)} MB) [Reason: ${file.reason}]...`);
+
+    try {
+      await downloadFileFromDrive(
+        drive,
+        file.id,
+        targetLocalPath,
+        file.size,
+        (percent, bytes) => {
+          progressCallback(file.relPath, percent, bytes, currentProgressOp, totalOps);
+        }
+      );
+
+      const mtimeSec = file.modifiedTime / 1000;
+      fs.utimesSync(targetLocalPath, mtimeSec, mtimeSec);
+
+      downloadedCount++;
+      logCallback(`[Success] Downloaded: ${file.relPath}`);
+    } catch (error) {
+      logCallback(`[Error Downloading] ${file.relPath}: ${error.message}`);
+    }
+  }
+
+  // --- Step E: Uploads ---
   for (const file of uploads) {
+    currentProgressOp++;
     const parentDir = path.dirname(file.relPath);
-    const parentId = parentDir === '.' ? targetFolderId : await ensureDrivePath(drive, targetFolderId, parentDir, driveFoldersCache);
+    const parentId = parentDir === '.' ? driveFolderId : await ensureDrivePath(drive, driveFolderId, parentDir, driveFoldersCache);
     const fileName = path.basename(file.relPath);
 
-    logCallback(`[Syncing] ${file.relPath} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`);
+    logCallback(`[Uploading] ${file.relPath} (${(file.size / (1024 * 1024)).toFixed(2)} MB) [Reason: ${file.reason}]...`);
 
     try {
       const fileStream = fs.createReadStream(file.absolutePath);
       const progressStream = new ProgressStream(file.size, (percent, bytes) => {
-        progressCallback(file.relPath, percent, bytes, uploadedCount + 1, uploads.length);
+        progressCallback(file.relPath, percent, bytes, currentProgressOp, totalOps);
       });
 
       fileStream.pipe(progressStream);
 
+      let response;
       if (file.type === 'new') {
-        await drive.files.create({
+        response = await drive.files.create({
           requestBody: {
             name: fileName,
             parents: [parentId]
           },
           media: {
             body: progressStream
-          }
+          },
+          fields: 'id, name, modifiedTime, size'
         });
       } else {
-        // Update files on Drive
-        await drive.files.update({
+        response = await drive.files.update({
           fileId: file.fileId,
           media: {
             body: progressStream
-          }
+          },
+          fields: 'id, name, modifiedTime, size'
         });
       }
 
+      const remoteMtime = new Date(response.data.modifiedTime).getTime();
+      const remoteMtimeSec = remoteMtime / 1000;
+      fs.utimesSync(file.absolutePath, remoteMtimeSec, remoteMtimeSec);
+
       uploadedCount++;
-      logCallback(`[Success] Synced: ${file.relPath}`);
+      logCallback(`[Success] Uploaded: ${file.relPath}`);
     } catch (error) {
-      logCallback(`[Error Syncing] ${file.relPath}: ${error.message}`);
+      logCallback(`[Error Uploading] ${file.relPath}: ${error.message}`);
     }
   }
 
-  logCallback(`Sync session completed. Mapped: ${localPath}. Synced: ${uploadedCount}, Deleted: ${deletedCount}.`);
-  return { uploaded: uploadedCount, deleted: deletedCount };
+  logCallback(`Sync session completed.`);
+  logCallback(`- Downloaded: ${downloadedCount}`);
+  logCallback(`- Uploaded: ${uploadedCount}`);
+  logCallback(`- Deleted Local: ${deletedLocalCount}`);
+  logCallback(`- Deleted Drive: ${deletedRemoteCount}`);
+
+  return { uploaded: uploadedCount, downloaded: downloadedCount, deletedLocal: deletedLocalCount, deletedRemote: deletedRemoteCount };
 }
 
 /**

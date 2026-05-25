@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('api', {
   selectFolder: () => ipcRenderer.invoke('folder:select'),
   addFolder: (localPath) => ipcRenderer.invoke('folder:add', localPath),
   removeFolder: (localPath) => ipcRenderer.invoke('folder:remove', localPath),
+  listDriveFolders: (parentId) => ipcRenderer.invoke('drive:list-folders', parentId),
+  getFolderMetadata: (folderId) => ipcRenderer.invoke('drive:get-folder-metadata', folderId),
+  mapDriveFolder: (driveFolderId, driveFolderName) => ipcRenderer.invoke('folder:map-drive', driveFolderId, driveFolderName),
 
   // Sync Operations
   startSync: () => ipcRenderer.invoke('sync:start'),

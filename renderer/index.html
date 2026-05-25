@@ -187,8 +187,8 @@
       <section id="folders-view" class="tab-content">
         <header class="view-header">
           <div>
-            <h1>Sync Folder Mappings</h1>
-            <p class="subtitle">Select folders on your local Linux system to sync to your Drive</p>
+            <h1>Sync Google Drive Folders</h1>
+            <p class="subtitle">Select folders on your Google Drive to sync with your local machine</p>
           </div>
           <button class="btn btn-secondary" id="btn-add-folder">
             <span class="btn-icon">
@@ -361,6 +361,42 @@
 
     </main>
 
+  </div>
+
+  <!-- Google Drive Folder Picker Modal -->
+  <div class="modal-backdrop" id="folder-picker-modal">
+    <div class="modal-window">
+      <div class="modal-header">
+        <h2>Select Google Drive Folder</h2>
+        <button id="btn-close-picker" style="background: none; border: none; color: var(--text-dim); cursor: pointer; display: flex; align-items: center; justify-content: center;">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <!-- Breadcrumb Navigation -->
+        <div class="modal-breadcrumbs" id="modal-breadcrumbs">
+          <span class="breadcrumb-item" data-id="root">My Drive</span>
+        </div>
+        
+        <!-- Folder List -->
+        <div class="modal-folder-list-container">
+          <div class="modal-folder-list" id="modal-folder-list">
+            <div class="modal-loading-state">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="animation: spin 1.2s linear infinite;">
+                <line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"/><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"/><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"/>
+              </svg>
+              <p>Loading your Google Drive folders...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="btn-cancel-picker">Cancel</button>
+        <button class="btn btn-primary" id="btn-confirm-picker" disabled>Select Folder</button>
+      </div>
+    </div>
   </div>
 
 </body>
