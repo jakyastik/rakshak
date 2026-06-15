@@ -31,6 +31,12 @@ def setup_tray_and_run():
     def on_sync(icon, item):
         print("sync", flush=True)
         
+    def on_settings(icon, item):
+        print("settings", flush=True)
+        
+    def on_logs(icon, item):
+        print("logs", flush=True)
+        
     def on_quit(icon, item):
         print("quit", flush=True)
         icon.stop()
@@ -48,6 +54,8 @@ def setup_tray_and_run():
     menu = pystray.Menu(
         pystray.MenuItem("Open Rakshak", on_open, default=True),
         pystray.MenuItem("Sync Now", on_sync),
+        pystray.MenuItem("Settings", on_settings),
+        pystray.MenuItem("Logs", on_logs),
         pystray.MenuItem("Quit", on_quit)
     )
     

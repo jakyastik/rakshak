@@ -559,6 +559,10 @@ class RakshakWindow(Adw.ApplicationWindow):
             removed = folders.pop(index)
             config.update_config({"folders": folders})
             self.append_log_message(f"Removed folder mapping: {removed['localPath']}")
+            try:
+                sync.remove_last_local_map(removed["localPath"])
+            except Exception:
+                pass
             self.render_mapped_folders()
             self.init_watcher()
 
@@ -771,6 +775,17 @@ class RakshakWindow(Adw.ApplicationWindow):
             
     def on_local_change_detected(self, src_path):
         """Callback triggered when a local file creation/modification/deletion event occurs."""
+        if not src_path:
+            return
+        # Filter first in the watchdog background thread to avoid waking up GLib main loop unnecessarily
+        parts = src_path.split(os.sep)
+        if any(p.startswith(".") for p in parts if p) or any(p in ("node_modules", "Cache", "Code Cache") for p in parts):
+            return
+            
+        basename = os.path.basename(src_path)
+        if basename.endswith("~") or ".gdoc" in basename or "goutputstream" in basename:
+            return
+
         # Safely dispatch to the main thread to ensure GLib thread safety
         GLib.idle_add(self._handle_local_change_safe, src_path)
         # Force the main GLib context to wake up instantly to process queue
@@ -780,8 +795,7 @@ class RakshakWindow(Adw.ApplicationWindow):
         if sync.is_sync_running():
             return
             
-        # Ignore if any component in the directory path is hidden (starts with a dot)
-        # or matches common heavy development cache/temp folders
+        # Double check filters in main thread to ensure consistency
         parts = src_path.split(os.sep)
         if any(p.startswith(".") for p in parts if p) or any(p in ("node_modules", "Cache", "Code Cache") for p in parts):
             return
@@ -805,7 +819,6 @@ class RakshakWindow(Adw.ApplicationWindow):
             GLib.idle_add(self.on_sync_clicked, None)
             GLib.main_context_default().wakeup()
         return False # Return False to execute exactly once
-
 
 
     def add_nautilus_bookmark(self):
@@ -963,6 +976,16 @@ class RakshakWindow(Adw.ApplicationWindow):
                             GLib.idle_add(self.present)
                         elif msg == "sync":
                             GLib.idle_add(self.on_sync_clicked, None)
+                        elif msg == "settings":
+                            def show_settings():
+                                self.view_stack.set_visible_child_name("settings")
+                                self.present()
+                            GLib.idle_add(show_settings)
+                        elif msg == "logs":
+                            def show_logs():
+                                self.view_stack.set_visible_child_name("logs")
+                                self.present()
+                            GLib.idle_add(show_logs)
                         elif msg == "quit":
                             GLib.idle_add(self.force_quit)
                 except Exception as e:
@@ -998,6 +1021,14 @@ class LocalFolderChangeHandler(FileSystemEventHandler):
         super().__init__()
         self.callback = callback
         
-    def on_any_event(self, event):
-        # Trigger sync on both file and directory events to capture all structural changes
+    def on_created(self, event):
         self.callback(event.src_path)
+        
+    def on_deleted(self, event):
+        self.callback(event.src_path)
+        
+    def on_modified(self, event):
+        self.callback(event.src_path)
+        
+    def on_moved(self, event):
+        self.callback(event.dest_path)

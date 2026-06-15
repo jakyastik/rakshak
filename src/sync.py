@@ -43,6 +43,55 @@ def remove_file_state(local_abs_path):
         except Exception:
             pass
 
+def load_last_local_map():
+    path = os.path.expanduser("~/.config/rakshak/last_local_map.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_last_local_map(all_maps):
+    path = os.path.expanduser("~/.config/rakshak/last_local_map.json")
+    try:
+        with open(path, "w") as f:
+            json.dump(all_maps, f)
+    except Exception:
+        pass
+
+def remove_last_local_map(local_path):
+    path = os.path.expanduser("~/.config/rakshak/last_local_map.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r") as f:
+                db = json.load(f)
+            if local_path in db:
+                del db[local_path]
+                with open(path, "w") as f:
+                    json.dump(db, f)
+        except Exception:
+            pass
+
+def check_folder_synced_states(local_map):
+    db_path = os.path.expanduser("~/.config/rakshak/file_states.json")
+    if not os.path.exists(db_path):
+        return False
+    try:
+        with open(db_path, "r") as f:
+            db = json.load(f)
+    except Exception:
+        return False
+        
+    for rel_path, item in local_map.items():
+        if not item["isFolder"]:
+            abs_path = item["absolutePath"]
+            if db.get(abs_path) != "synced":
+                return False
+    return True
+
+
 def is_sync_running():
     global _is_sync_running
     return _is_sync_running
@@ -110,12 +159,30 @@ def scan_drive_folder(drive_service, folder_id, current_rel_path=""):
                     
             size = int(file.get("size", 0)) if not is_folder else 0
             
-            items[rel_path] = {
-                "id": file.get("id"),
-                "size": size,
-                "modifiedTime": mtime_ms,
-                "isFolder": is_folder
-            }
+            if rel_path in items:
+                # Duplicate found! Keep the newest one and delete the older one
+                existing = items[rel_path]
+                if mtime_ms > existing["modifiedTime"]:
+                    old_id = existing["id"]
+                    items[rel_path] = {
+                        "id": file.get("id"),
+                        "size": size,
+                        "modifiedTime": mtime_ms,
+                        "isFolder": is_folder
+                    }
+                else:
+                    old_id = file.get("id")
+                try:
+                    drive_service.files().delete(fileId=old_id).execute()
+                except Exception:
+                    pass
+            else:
+                items[rel_path] = {
+                    "id": file.get("id"),
+                    "size": size,
+                    "modifiedTime": mtime_ms,
+                    "isFolder": is_folder
+                }
             
             if is_folder:
                 # Recurse subfolders
@@ -240,6 +307,29 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
     log_cb("Scanning local files...")
     local_map = scan_local_folder(local_path)
     
+    # Check if we can skip the sync based on local cache comparisons
+    last_maps = load_last_local_map()
+    last_map = last_maps.get(local_path)
+    
+    can_skip = False
+    if last_map and check_folder_synced_states(local_map):
+        if len(local_map) == len(last_map):
+            match = True
+            for rel_path, item in local_map.items():
+                last_item = last_map.get(rel_path)
+                if not last_item:
+                    match = False
+                    break
+                if item["size"] != last_item["size"] or item["modifiedTime"] != last_item["modifiedTime"] or item["isFolder"] != last_item["isFolder"]:
+                    match = False
+                    break
+            if match:
+                can_skip = True
+                
+    if can_skip:
+        log_cb("No local changes detected and all files are already synced. Skipping backup.")
+        return 0, 0, 0, 0
+        
     # Mark local files as syncing
     for rel_path, item in local_map.items():
         if not item["isFolder"]:
@@ -284,6 +374,19 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
     
     if total_ops == 0:
         log_cb("Backup is already perfectly up-to-date!")
+        try:
+            last_maps = load_last_local_map()
+            serializable_map = {}
+            for rel_path, item in local_map.items():
+                serializable_map[rel_path] = {
+                    "size": item["size"],
+                    "modifiedTime": item["modifiedTime"],
+                    "isFolder": item["isFolder"]
+                }
+            last_maps[local_path] = serializable_map
+            save_last_local_map(last_maps)
+        except Exception as e:
+            log_cb(f"Warning: Could not save local map cache: {e}")
         return 0, 0, 0, 0
         
     up_count, del_count = 0, 0
@@ -384,6 +487,21 @@ def sync_folder(folder_mapping, log_cb, progress_cb):
             update_file_state(file["absolutePath"], "error")
             log_cb(f"[Error Uploading] {file['relPath']}: {e}")
             
+    # Update last local map cache if the sync completed
+    try:
+        last_maps = load_last_local_map()
+        serializable_map = {}
+        for rel_path, item in local_map.items():
+            serializable_map[rel_path] = {
+                "size": item["size"],
+                "modifiedTime": item["modifiedTime"],
+                "isFolder": item["isFolder"]
+            }
+        last_maps[local_path] = serializable_map
+        save_last_local_map(last_maps)
+    except Exception as e:
+        log_cb(f"Warning: Could not save local map cache: {e}")
+        
     return 0, up_count, 0, del_count
 
 def _sync_worker(log_cb, progress_cb, completion_cb):
