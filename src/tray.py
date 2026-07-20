@@ -7,8 +7,12 @@ import pystray
 
 # Set up preferred system tray backends for Linux/Wayland compatibility
 if "PYSTRAY_BACKEND" not in os.environ:
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+    try:
+        import gi
+        gi.require_version('AppIndicator3', '0.1')
         os.environ["PYSTRAY_BACKEND"] = "appindicator"
+    except Exception:
+        os.environ["PYSTRAY_BACKEND"] = "gtk"
 
 # UNIX Kernel-Level Parent Death Signal Registration (PR_SET_PDEATHSIG)
 # This ensures the kernel automatically terminates this process with SIGTERM

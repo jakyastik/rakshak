@@ -585,7 +585,7 @@ class RakshakWindow(Adw.ApplicationWindow):
             return
             
         dialog = Gtk.FileChooserNative(
-            title="Select Folder to Backup",
+            title="Select Folder for 2-Way Sync",
             transient_for=self,
             action=Gtk.FileChooserAction.SELECT_FOLDER
         )
@@ -610,7 +610,7 @@ class RakshakWindow(Adw.ApplicationWindow):
                 dialog = Adw.MessageDialog(
                     transient_for=self,
                     heading="Already Mapped",
-                    body=f"The folder '{local_path}' is already configured for backups."
+                    body=f"The folder '{local_path}' is already configured for sync."
                 )
                 dialog.add_response("ok", "OK")
                 dialog.present()
@@ -632,7 +632,7 @@ class RakshakWindow(Adw.ApplicationWindow):
         
         updated = [*folders, new_mapping]
         config.update_config({"folders": updated})
-        self.append_log_message(f"Added local backup folder: {local_path} -> UniqueName: '{candidate_name}'")
+        self.append_log_message(f"Added local sync folder: {local_path} -> UniqueName: '{candidate_name}'")
         self.render_mapped_folders()
         self.init_watcher()
 
