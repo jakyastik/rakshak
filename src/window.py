@@ -323,10 +323,35 @@ class RakshakWindow(Adw.ApplicationWindow):
         btn_save_row.add_suffix(btn_save_pref)
         
         # 2. Account Connection Group
-        self.gcp_group = Adw.PreferencesGroup(title="Google Account")
+        self.gcp_group = Adw.PreferencesGroup(title="Google Account & Credentials")
         page.add(self.gcp_group)
+
+        # Import JSON File Row
+        row_import = Adw.ActionRow(title="OAuth Credentials File", subtitle="Import client_secret.json downloaded from Google Cloud Console")
+        btn_import = Gtk.Button(label="Import credentials.json")
+        btn_import.set_valign(Gtk.Align.CENTER)
+        btn_import.connect("clicked", self.on_import_credentials_file)
+        row_import.add_suffix(btn_import)
+        self.gcp_group.add(row_import)
+
+        # Client ID Input Row
+        self.row_client_id = Adw.ActionRow(title="Google Client ID")
+        self.input_client_id = Gtk.Entry()
+        self.input_client_id.set_valign(Gtk.Align.CENTER)
+        self.input_client_id.set_size_request(300, -1)
+        self.row_client_id.add_suffix(self.input_client_id)
+        self.gcp_group.add(self.row_client_id)
         
-        btn_row = Adw.ActionRow(title="Google Account Connection", subtitle="Sign in to your Google Account using your web browser")
+        # Client Secret Input Row
+        self.row_client_secret = Adw.ActionRow(title="Google Client Secret")
+        self.input_client_secret = Gtk.Entry()
+        self.input_client_secret.set_visibility(False)
+        self.input_client_secret.set_valign(Gtk.Align.CENTER)
+        self.input_client_secret.set_size_request(300, -1)
+        self.row_client_secret.add_suffix(self.input_client_secret)
+        self.gcp_group.add(self.row_client_secret)
+        
+        btn_row = Adw.ActionRow(title="Account Connection", subtitle="Sign in to your Google Account using your web browser")
         self.gcp_group.add(btn_row)
         
         self.btn_link_auth = Gtk.Button(label="Link Google Account")
@@ -481,16 +506,64 @@ class RakshakWindow(Adw.ApplicationWindow):
         policy = settings.get("deletePolicy", "archive")
         self.widget_policy.set_active_id(policy)
 
+        # Credentials inputs
+        self.input_client_id.set_text(settings.get("client_id", ""))
+        self.input_client_secret.set_text(settings.get("client_secret", ""))
+
     # ==========================================================================
     # Actions & Interactions Callback Listeners
     # ==========================================================================
     
+    def on_import_credentials_file(self, btn):
+        dialog = Gtk.FileChooserNative(
+            title="Select Google OAuth credentials.json",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN
+        )
+        filter_json = Gtk.FileFilter()
+        filter_json.set_name("JSON Files (*.json)")
+        filter_json.add_pattern("*.json")
+        dialog.add_filter(filter_json)
+        dialog.connect("response", self._on_credentials_file_picked)
+        dialog.show()
+
+    def _on_credentials_file_picked(self, dialog, response_id):
+        if response_id == Gtk.ResponseType.ACCEPT:
+            gfile = dialog.get_file()
+            file_path = gfile.get_path()
+            if file_path and os.path.exists(file_path):
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    cfg = data.get("installed") or data.get("web") or data
+                    cid = cfg.get("client_id", "").strip()
+                    csec = cfg.get("client_secret", "").strip()
+                    if cid and csec:
+                        self.input_client_id.set_text(cid)
+                        self.input_client_secret.set_text(csec)
+                        config.update_config({"settings": {"client_id": cid, "client_secret": csec}})
+                        self.append_log_message(f"Imported credentials from '{os.path.basename(file_path)}'")
+                    else:
+                        raise ValueError("File does not contain valid client_id and client_secret keys.")
+                except Exception as e:
+                    self.append_log_message(f"Failed to import credentials: {e}")
+                    err_dialog = Adw.MessageDialog(
+                        transient_for=self,
+                        heading="Invalid Credentials File",
+                        body=f"Could not parse OAuth credentials file: {e}"
+                    )
+                    err_dialog.add_response("ok", "OK")
+                    err_dialog.present()
+        dialog.destroy()
+
     def on_save_preferences(self, btn):
         updates = {
             "settings": {
                 "autoSync": self.widget_auto_switch.get_active(),
                 "syncInterval": int(self.widget_interval.get_value()),
-                "deletePolicy": self.widget_policy.get_active_id()
+                "deletePolicy": self.widget_policy.get_active_id(),
+                "client_id": self.input_client_id.get_text().strip(),
+                "client_secret": self.input_client_secret.get_text().strip()
             }
         }
         config.update_config(updates)
@@ -498,6 +571,30 @@ class RakshakWindow(Adw.ApplicationWindow):
         self.setup_auto_sync_timer()
 
     def on_link_account(self, btn):
+        cid = self.input_client_id.get_text().strip()
+        csec = self.input_client_secret.get_text().strip()
+        
+        app_config = config.get_config()
+        current_id = cid or app_config["settings"].get("client_id")
+        current_secret = csec or app_config["settings"].get("client_secret")
+        
+        if not current_id or not current_secret:
+            dialog = Adw.MessageDialog(
+                transient_for=self,
+                heading="Google OAuth Credentials Required",
+                body="Google OAuth requires a registered Client ID to open sign-in in your browser.\n\nPlease enter your Client ID and Client Secret or click 'Import credentials.json' in Settings, then click 'Link Google Account'."
+            )
+            dialog.add_response("ok", "OK")
+            dialog.present()
+            return
+            
+        config.update_config({
+            "settings": {
+                "client_id": current_id,
+                "client_secret": current_secret
+            }
+        })
+        
         try:
             self.append_log_message("Launching Google OAuth sign-in flow in your browser...")
             auth.start_auth_server(on_success_callback=lambda: GLib.idle_add(self.on_auth_success))
