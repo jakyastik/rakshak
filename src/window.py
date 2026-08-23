@@ -218,11 +218,19 @@ class RakshakWindow(Adw.ApplicationWindow):
         )
         page.add(mapping_group)
         
-        btn_map_folder = Gtk.Button(label="Map Folder")
-        btn_map_folder.add_css_class("suggested-action")
-        btn_map_folder.set_valign(Gtk.Align.CENTER)
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box.set_valign(Gtk.Align.CENTER)
+        
+        btn_map_cloud = Gtk.Button(label="Choose Cloud Folder")
+        btn_map_cloud.add_css_class("suggested-action")
+        btn_map_cloud.connect("clicked", self.on_map_cloud_folder_clicked)
+        btn_box.append(btn_map_cloud)
+        
+        btn_map_folder = Gtk.Button(label="Map Local Folder")
         btn_map_folder.connect("clicked", self.on_map_folder_clicked)
-        mapping_group.set_header_suffix(btn_map_folder)
+        btn_box.append(btn_map_folder)
+        
+        mapping_group.set_header_suffix(btn_box)
         
         # Mapped Folders Group
         self.folders_list_group = Adw.PreferencesGroup(title="Currently Mapped Folders")
@@ -314,30 +322,11 @@ class RakshakWindow(Adw.ApplicationWindow):
         btn_save_pref.connect("clicked", self.on_save_preferences)
         btn_save_row.add_suffix(btn_save_pref)
         
-        # 2. GCP Credentials Group
-        self.gcp_group = Adw.PreferencesGroup(title="Google API Credentials Settings")
+        # 2. Account Connection Group
+        self.gcp_group = Adw.PreferencesGroup(title="Google Account")
         page.add(self.gcp_group)
         
-        # Client ID Input
-        self.row_client_id = Adw.ActionRow(title="Google Client ID")
-        self.input_client_id = Gtk.Entry()
-        self.input_client_id.set_valign(Gtk.Align.CENTER)
-        self.input_client_id.set_size_request(300, -1)
-        self.row_client_id.add_suffix(self.input_client_id)
-        self.gcp_group.add(self.row_client_id)
-        
-        # Client Secret Input
-        self.row_client_secret = Adw.ActionRow(title="Google Client Secret")
-        self.input_client_secret = Gtk.Entry()
-        self.input_client_secret.set_visibility(False)
-        self.input_client_secret.set_valign(Gtk.Align.CENTER)
-        self.input_client_secret.set_size_request(300, -1)
-        self.row_client_secret.add_suffix(self.input_client_secret)
-        self.gcp_group.add(self.row_client_secret)
-        
-        # Action Buttons Row
-        btn_row = Adw.ActionRow(title="Account Connection")
-        btn_row.set_subtitle("Link or unlink your Google Account credentials")
+        btn_row = Adw.ActionRow(title="Google Account Connection", subtitle="Sign in to your Google Account using your web browser")
         self.gcp_group.add(btn_row)
         
         self.btn_link_auth = Gtk.Button(label="Link Google Account")
@@ -386,7 +375,7 @@ class RakshakWindow(Adw.ApplicationWindow):
             self.btn_link_auth.set_visible(True)
             self.btn_logout.set_visible(False)
             self.lbl_auth_status.set_title("Google Drive Connection")
-            self.lbl_auth_status.set_subtitle("Not Connected. Please save Client ID &amp; Secret in Settings.")
+            self.lbl_auth_status.set_subtitle("Not Connected. Click 'Link Google Account' in Settings to sign in.")
             self.lbl_quota_title.set_markup("<span weight='bold' size='large'>Storage Usage Not Available</span>")
             self.lbl_quota_sub.set_label("Connect your account first.")
             self.storage_chart.set_fraction(0)
@@ -434,7 +423,7 @@ class RakshakWindow(Adw.ApplicationWindow):
             self.btn_link_auth.set_visible(True)
             self.btn_logout.set_visible(False)
             self.lbl_auth_status.set_title("Google Drive Connection")
-            self.lbl_auth_status.set_subtitle("Not Connected. Please save Client ID &amp; Secret in Settings.")
+            self.lbl_auth_status.set_subtitle("Not Connected. Click 'Link Google Account' in Settings to sign in.")
             self.lbl_quota_title.set_markup("<span weight='bold' size='large'>Storage Usage Not Available</span>")
             self.lbl_quota_sub.set_label("Connect your account first.")
             self.storage_chart.set_fraction(0)
@@ -491,10 +480,6 @@ class RakshakWindow(Adw.ApplicationWindow):
         
         policy = settings.get("deletePolicy", "archive")
         self.widget_policy.set_active_id(policy)
-        
-        # GCP IDs
-        self.input_client_id.set_text(settings.get("client_id", ""))
-        self.input_client_secret.set_text(settings.get("client_secret", ""))
 
     # ==========================================================================
     # Actions & Interactions Callback Listeners
@@ -513,32 +498,18 @@ class RakshakWindow(Adw.ApplicationWindow):
         self.setup_auto_sync_timer()
 
     def on_link_account(self, btn):
-        client_id = self.input_client_id.get_text().strip()
-        client_secret = self.input_client_secret.get_text().strip()
-        
-        if not client_id or not client_secret:
-            dialog = Adw.MessageDialog(
-                transient_for=self,
-                heading="API Credentials Required",
-                body="You must input both Client ID and Client Secret in the fields below to start authentication."
-            )
-            dialog.add_response("ok", "OK")
-            dialog.present()
-            return
-            
-        # Update config with credentials
-        config.update_config({
-            "settings": {
-                "client_id": client_id,
-                "client_secret": client_secret
-            }
-        })
-        
         try:
-            self.append_log_message("Launching Google OAuth Browser verification server on port 32993...")
+            self.append_log_message("Launching Google OAuth sign-in flow in your browser...")
             auth.start_auth_server(on_success_callback=lambda: GLib.idle_add(self.on_auth_success))
         except Exception as e:
             self.append_log_message(f"Error starting auth flow: {e}")
+            dialog = Adw.MessageDialog(
+                transient_for=self,
+                heading="Authentication Error",
+                body=f"Failed to start authentication: {e}"
+            )
+            dialog.add_response("ok", "OK")
+            dialog.present()
             
     def on_auth_success(self):
         self.append_log_message("Authentication successful! Loading your quota info...")
@@ -571,6 +542,54 @@ class RakshakWindow(Adw.ApplicationWindow):
             self.append_log_message(f"Opening local path in GNOME Files: {row.folder_path}")
             import subprocess
             subprocess.run(["xdg-open", row.folder_path])
+
+    def on_map_cloud_folder_clicked(self, btn):
+        """Opens Drive Folder Picker dialog to select a folder from Google Drive."""
+        if not auth.is_authenticated():
+            dialog = Adw.MessageDialog(
+                transient_for=self,
+                heading="Connection Required",
+                body="Please connect your Google Account in Settings first before mapping folders."
+            )
+            dialog.add_response("ok", "OK")
+            dialog.present()
+            return
+            
+        picker = DriveFolderPicker(parent_window=self, on_selected_callback=self._on_cloud_folder_selected)
+        picker.present()
+
+    def _on_cloud_folder_selected(self, folder_id, folder_name):
+        google_drive_root = os.path.expanduser("~/Google Drive")
+        local_path = os.path.join(google_drive_root, folder_name)
+        os.makedirs(local_path, exist_ok=True)
+
+        app_config = config.get_config()
+        folders = app_config.get("folders", [])
+        
+        # Check uniqueness
+        for f in folders:
+            if f.get("driveFolderId") == folder_id or f["localPath"] == local_path:
+                dialog = Adw.MessageDialog(
+                    transient_for=self,
+                    heading="Already Mapped",
+                    body=f"The cloud folder '{folder_name}' is already configured for sync."
+                )
+                dialog.add_response("ok", "OK")
+                dialog.present()
+                return
+
+        new_mapping = {
+            "localPath": local_path,
+            "backupName": folder_name,
+            "driveFolderId": folder_id,
+            "lastSynced": None
+        }
+
+        updated = [*folders, new_mapping]
+        config.update_config({"folders": updated})
+        self.append_log_message(f"Added cloud sync folder: Google Drive '{folder_name}' -> Local '{local_path}'")
+        self.render_mapped_folders()
+        self.init_watcher()
 
     def on_map_folder_clicked(self, btn):
         """Opens native Local Folder Chooser Dialog."""

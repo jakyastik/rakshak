@@ -4,11 +4,16 @@ import json
 CONFIG_DIR = os.path.expanduser("~/.config/rakshak")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
+DEFAULT_CLIENT_ID = os.environ.get("RAKSHAK_CLIENT_ID", "")
+DEFAULT_CLIENT_SECRET = os.environ.get("RAKSHAK_CLIENT_SECRET", "")
+
 DEFAULT_CONFIG = {
     "settings": {
         "autoSync": False,
         "syncInterval": 30,
-        "deletePolicy": "clean"
+        "deletePolicy": "clean",
+        "client_id": DEFAULT_CLIENT_ID,
+        "client_secret": DEFAULT_CLIENT_SECRET
     },
     "folders": []
 }

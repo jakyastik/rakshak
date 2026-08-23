@@ -181,11 +181,11 @@ def start_auth_server(on_success_callback=None):
     global _flow, _server
     
     app_config = config.get_config()
-    client_id = app_config["settings"].get("client_id")
-    client_secret = app_config["settings"].get("client_secret")
+    client_id = app_config["settings"].get("client_id") or config.DEFAULT_CLIENT_ID
+    client_secret = app_config["settings"].get("client_secret") or config.DEFAULT_CLIENT_SECRET
     
     if not client_id or not client_secret:
-        raise ValueError("Google Client ID or Client Secret is missing in settings.")
+        raise ValueError("Google Client ID or Client Secret is missing.")
         
     client_config = {
         "installed": {
